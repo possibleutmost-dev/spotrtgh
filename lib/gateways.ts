@@ -1055,12 +1055,207 @@ const shinobipay: GatewayAdapter = {
   },
 };
 
+// ----------------------------------------------------------------- PayMulti
+
+/**
+ * PayMulti Gateway (https://paymultigateway.com/docs). Ghana mobile money: the
+ * prompt goes straight to the player's handset. Amounts are whole pesewas
+ * (25000 is GH₵250.00). A payment is looked up by PayMulti's own pay_ id, kept
+ * on the payment row, or by our reference when the start call lost its reply.
+ */
+const PAYMULTI_BASE = "https://paymultigateway.com/api/v1";
+
+/** Where PayMulti posts payment.* events. Registered in its dashboard. */
+export const PAYMULTI_CALLBACK_PATH = "/api/deposits/paymulti/callback";
+
+function paymultiAllowTest(): boolean {
+  return env("PAYMULTI_ALLOW_TEST") === "1";
+}
+
+/**
+ * A test key "succeeds" without any money moving, which would credit a real
+ * wallet for nothing. Only a live key may take deposits unless the deployment
+ * says otherwise (local testing).
+ */
+function paymultiKey(): string | null {
+  const key = env("PAYMULTI_SECRET_KEY");
+  if (!key) return null;
+  if (key.startsWith("sk_live_")) return key;
+  return paymultiAllowTest() ? key : null;
+}
+
+/** True when a live PayMulti key is in place and deposits can start on it. */
+export function paymultiReady(): boolean {
+  return paymultiKey() !== null;
+}
+
+function paymultiNetwork(chosen: string | undefined, localPhone: string): "mtn" | "telecel" | "airteltigo" | "gmoney" {
+  const pick = (chosen ?? "").toLowerCase();
+  if (pick.includes("g-money") || pick.includes("gmoney")) return "gmoney";
+  return shinobipayNetwork(chosen, localPhone).toLowerCase() as "mtn" | "telecel" | "airteltigo";
+}
+
+const PAYMULTI_REASONS: Record<string, string> = {
+  insufficient_funds: "There is not enough money on that wallet",
+  customer_declined: "The payment was declined on the phone",
+  customer_canceled: "The payment was cancelled on the phone",
+  prompt_expired: "The prompt was not approved in time",
+  invalid_phone: "That mobile money number is not valid",
+  invalid_wallet: "There is no mobile money wallet on that number for the network selected",
+  invalid_network: "That number is not on the network selected. Change the network and try again",
+  amount_too_large: "That amount is over what the network accepts in one payment",
+  amount_too_small: "That amount is too small",
+  network_unavailable: "The network is not responding right now. Try again shortly",
+  provider_error: "The network is not responding right now. Try again shortly",
+  connector_unavailable: "The network is not responding right now. Try again shortly",
+};
+
+async function paymultiRequest(
+  path: string,
+  init?: { method?: string; body?: string; idempotencyKey?: string },
+): Promise<{ status: number; json: Record<string, unknown> | null }> {
+  const key = paymultiKey();
+  if (!key) return { status: 0, json: null };
+  try {
+    const res = await fetch(`${PAYMULTI_BASE}${path}`, {
+      method: init?.method ?? "GET",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...(init?.idempotencyKey ? { "Idempotency-Key": init.idempotencyKey } : {}),
+      },
+      body: init?.body,
+      cache: "no-store",
+      signal: AbortSignal.timeout(30_000),
+    });
+    const text = await res.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        json = parsed as Record<string, unknown>;
+      }
+    } catch {
+      json = null;
+    }
+    return { status: res.status, json };
+  } catch (err) {
+    console.error("[paymulti] request failed", path, err instanceof Error ? err.message : err);
+    return { status: 0, json: null };
+  }
+}
+
+/**
+ * What a payment says about one deposit. Only "succeeded" is paid. A test-mode
+ * payment never counts unless this deployment allows test keys. A payment that
+ * was refunded or reversed before it was credited is not credited.
+ */
+export function paymultiOutcome(
+  payment: Record<string, unknown> | null | undefined,
+  reference: string,
+): ChargeOutcome {
+  if (!payment || payment.object !== "payment") return { status: "pending" };
+  if (payment.reference !== reference) return { status: "pending" };
+  if (payment.livemode !== true && !paymultiAllowTest()) return { status: "pending" };
+  const state = String(payment.status ?? "").toLowerCase();
+  if (state === "failed" || state === "canceled" || state === "refunded" || state === "partially_refunded") {
+    return { status: "failed" };
+  }
+  if (state !== "succeeded") return { status: "pending" };
+  const minor = Number(payment.amount);
+  if (!Number.isInteger(minor) || minor <= 0) return { status: "pending" };
+  return {
+    status: "confirmed",
+    paidAmount: minor / 100,
+    paidCurrency: typeof payment.currency === "string" ? payment.currency : undefined,
+  };
+}
+
+const paymulti: GatewayAdapter = {
+  id: "paymulti",
+  label: "PayMulti",
+  async start({ reference, amount, currency, phone, redirectUrl, network }) {
+    const unavailable = "Online deposits are not available right now";
+    if (!paymultiKey()) return { ok: false, error: unavailable };
+    if (currency.toUpperCase() !== "GHS") return { ok: false, error: unavailable };
+
+    const local = alphapayPhone(phone, currency);
+    if (!/^0\d{9}$/.test(local)) return { ok: false, error: "Enter a valid mobile money number" };
+
+    const { status, json } = await paymultiRequest("/payments", {
+      method: "POST",
+      // One key per deposit reference: a retry can never charge twice.
+      idempotencyKey: reference,
+      // No customer email is sent: PayMulti would email a paid-for receipt.
+      body: JSON.stringify({
+        amount: Math.round(amount * 100),
+        currency: "GHS",
+        reference,
+        description: "Pep Stake deposit",
+        return_url: redirectUrl,
+        payment_method: { type: "mobile_money", network: paymultiNetwork(network, local), phone: local },
+      }),
+    });
+
+    const id = typeof json?.id === "string" ? json.id : "";
+    if (!(status >= 200 && status < 300 && id)) {
+      const error = (json?.error && typeof json.error === "object" ? json.error : {}) as Record<string, unknown>;
+      const code = String(error.code ?? "");
+      console.error("[paymulti] create", status, code, String(error.message ?? "").slice(0, 200));
+      return { ok: false, error: PAYMULTI_REASONS[code] ?? unavailable };
+    }
+    if (String(json?.status ?? "").toLowerCase() === "failed") {
+      const failure = (json?.failure && typeof json.failure === "object" ? json.failure : {}) as Record<string, unknown>;
+      const code = String(failure.code ?? json?.failure_code ?? "");
+      return { ok: false, error: PAYMULTI_REASONS[code] ?? "That payment did not go through. Try again." };
+    }
+
+    const next = (json?.next_action && typeof json.next_action === "object" ? json.next_action : {}) as Record<string, unknown>;
+    const hostedPage = httpsCheckoutUrl(json?.checkout_url);
+    // A wallet that asks for an SMS code first is finished on PayMulti's own
+    // page for this payment, where the code is typed in.
+    const page = String(next.type ?? "") === "otp" ? hostedPage : null;
+
+    return {
+      ok: true,
+      awaitingPrompt: !page,
+      ...(page ? { redirectUrl: page } : {}),
+      metadata: {
+        paymulti_id: id,
+        paymulti_checkout_url: hostedPage,
+        ...(page ? { checkout_url: page } : {}),
+      },
+    };
+  },
+  async status(reference, meta) {
+    const id = typeof meta?.paymulti_id === "string" ? meta.paymulti_id : "";
+    if (/^pay_[A-Za-z0-9]{1,80}$/.test(id)) {
+      const { status, json } = await paymultiRequest(`/payments/${encodeURIComponent(id)}`);
+      if (!(status >= 200 && status < 300) || !json || json.id !== id) return { status: "pending" };
+      return paymultiOutcome(json, reference);
+    }
+    // The start call lost its reply, so there is no id. PayMulti can be asked
+    // by our own reference instead.
+    const { status, json } = await paymultiRequest(`/payments?limit=5&reference=${encodeURIComponent(reference)}`);
+    if (!(status >= 200 && status < 300) || !Array.isArray(json?.data)) return { status: "pending" };
+    const rows = (json.data as unknown[]).filter(
+      (r): r is Record<string, unknown> => !!r && typeof r === "object" && (r as Record<string, unknown>).reference === reference,
+    );
+    const paid = rows.find((r) => String(r.status).toLowerCase() === "succeeded");
+    if (paid) return paymultiOutcome(paid, reference);
+    // Only one attempt is ever opened per reference; anything else is unclear.
+    return rows.length === 1 ? paymultiOutcome(rows[0], reference) : { status: "pending" };
+  },
+};
+
 const ADAPTERS: Record<Gateway, GatewayAdapter> = {
   alphapay,
   paypulse,
   potpay,
   opustack,
   shinobipay,
+  paymulti,
 };
 
 /**

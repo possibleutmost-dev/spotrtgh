@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import { db } from "@/lib/supabase";
 import { getCountry } from "@/lib/countries";
 import { alphapaySessionUrl, httpsCheckoutUrl } from "@/lib/alphapay-url";
-import { adapterFor, alphapayHostedUrl, shinobipayReady } from "@/lib/gateways";
+import { adapterFor, alphapayHostedUrl, paymultiReady, shinobipayReady } from "@/lib/gateways";
+import type { Gateway } from "@/lib/countries";
 import { paymentReference } from "@/lib/codes";
 import { isFrozen, FROZEN_MESSAGE } from "@/lib/schema";
 
@@ -45,10 +46,11 @@ export async function POST(req: Request) {
   }
 
   const country = getCountry(user.country_code);
-  // Until a live ShinobiPay key is set on this deployment, its deposits go to
-  // OpusTack instead of failing.
-  const gateway =
-    country.gateway === "shinobipay" && !shinobipayReady() ? "opustack" : country.gateway;
+  // A rail with no live key on this deployment is skipped instead of failing:
+  // PayMulti falls back to ShinobiPay, and ShinobiPay to OpusTack.
+  let gateway: Gateway | null = country.gateway;
+  if (gateway === "paymulti" && !paymultiReady()) gateway = "shinobipay";
+  if (gateway === "shinobipay" && !shinobipayReady()) gateway = "opustack";
   const adapter = gateway ? adapterFor(gateway) : undefined;
   if (!adapter) {
     return NextResponse.json(
