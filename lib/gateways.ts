@@ -45,6 +45,13 @@ export interface StartResult {
   /** True when the rail additionally wants an OTP typed in. */
   awaitingOtp?: boolean;
   error?: string;
+  /**
+   * On a failed start: the outcome is unknown (a timeout, a duplicate
+   * reference), so the row stays pending to be verified, not marked failed.
+   */
+  keepPending?: boolean;
+  /** On a failed start: the HTTP status to hand the browser, when the rail gave one. */
+  httpStatus?: number;
 }
 
 export interface GatewayAdapter {
@@ -758,6 +765,259 @@ const potpay: GatewayAdapter = {
   },
 };
 
+// ------------------------------------------------------------------ Velora
+
+/**
+ * Velora (https://velora.marketpaygh.online), PotPay's successor after the
+ * platform reset. Hosted OTP checkout for Ghana mobile money:
+ *
+ *   1. initialize sends the player an SMS code only. Nothing is charged.
+ *   2. The player is sent to the exact checkout_url returned, types the code,
+ *      and Velora submits one MoMo collection they approve on the handset.
+ *   3. Only verify returning "success" for our reference, at the exact amount
+ *      and in GHS, credits the wallet.
+ *
+ * Amounts are major units as a string ("50.00" is GH₵50). The domain sent with
+ * each payment must be on the account's Allowed domains or the call is a 403.
+ */
+const VELORA_DEFAULT_BASE = "https://elsemat.marketpaygh.online/api";
+
+/** Velora posts its signed payment.succeeded here. The browser may land here too. */
+export const VELORA_CALLBACK_PATH = "/api/deposits/velora/callback";
+
+/** The base ends in /api exactly once and has no trailing slash. */
+function veloraBase(): string {
+  const set = (env("VELORA_API_BASE") ?? "").trim().replace(/\/+$/, "");
+  return set || VELORA_DEFAULT_BASE;
+}
+
+/**
+ * The live secret from the newly approved Velora account. It is kept apart
+ * from POTPAY_SECRET_KEY on purpose: that one belongs to a retired PotPay
+ * account and would only ever get a 401.
+ */
+function veloraKey(): string | null {
+  return env("VELORA_SECRET_KEY");
+}
+
+/** True when a Velora key is set and deposits can start on it. */
+export function veloraReady(): boolean {
+  return veloraKey() !== null;
+}
+
+/** The approved domain: VELORA_DOMAIN, then POTPAY_DOMAIN, then the site's own host. */
+function veloraDomain(origin: string): string {
+  const set = (env("VELORA_DOMAIN") ?? env("POTPAY_DOMAIN") ?? "").trim().toLowerCase();
+  if (set) return set.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  return new URL(origin).hostname.replace(/^www\./, "");
+}
+
+/** Velora's own words for a refused request, with anything secret-shaped removed. */
+function veloraErrorMessage(json: Record<string, unknown> | null, status: number): string {
+  const parts: string[] = [];
+  const err = json?.error;
+  if (typeof err === "string") pushAlphapayText(parts, err);
+  else if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    pushAlphapayText(parts, record.message);
+    pushAlphapayText(parts, record.detail);
+  }
+  pushAlphapayText(parts, json?.detail);
+  pushAlphapayText(parts, json?.message);
+  // A 400 may name the field at fault: { amount: ["..."] }.
+  if (!parts.length && json) {
+    for (const [field, value] of Object.entries(json)) {
+      if (Array.isArray(value)) {
+        const texts = value.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+        if (texts.length) parts.push(`${field}: ${texts.join(" ")}`);
+      }
+    }
+  }
+  const text = [...new Set(parts)]
+    .join(" ")
+    .replace(/sk_(?:live|test)_[A-Za-z0-9_-]+/gi, "")
+    .replace(/bearer\s+\S+/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+  if (text) return text;
+  if (status === 429) return "Too many attempts. Wait a minute and try again.";
+  return `Velora could not start this payment (HTTP ${status})`;
+}
+
+type VeloraReply =
+  | { kind: "reply"; status: number; json: Record<string, unknown> | null }
+  /** DNS, TLS or connection failure: the request never reached Velora. */
+  | { kind: "unreachable" }
+  /** Sent, but no answer in time. The outcome is unknown. */
+  | { kind: "timeout" };
+
+async function veloraRequest(path: string, init?: { method?: string; body?: string }): Promise<VeloraReply> {
+  const key = veloraKey();
+  if (!key) return { kind: "unreachable" };
+  try {
+    const res = await fetch(`${veloraBase()}${path}`, {
+      method: init?.method ?? "GET",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      },
+      body: init?.body,
+      cache: "no-store",
+      // Velora asks for up to 60 seconds on initialization (it sends the SMS).
+      signal: AbortSignal.timeout(init?.body ? 60_000 : 20_000),
+    });
+    const text = await res.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) json = parsed as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+    return { kind: "reply", status: res.status, json };
+  } catch (err) {
+    const name = err instanceof Error ? err.name : "";
+    if (name === "TimeoutError" || name === "AbortError") return { kind: "timeout" };
+    console.error("[velora] unreachable", path, err instanceof Error ? err.message : err);
+    return { kind: "unreachable" };
+  }
+}
+
+/** One support line per call: UTC time, HTTP status, reference. Never the key or a code. */
+function veloraLog(step: string, reference: string, status: number | string, note = "") {
+  console.info(`[velora] ${new Date().toISOString()} ${step} ref=${reference} http=${status}${note ? ` ${note}` : ""}`);
+}
+
+/** Exact money comparison on two-decimal strings, so 50 and "50.00" match. */
+function veloraCents(value: unknown): number | null {
+  const n = typeof value === "string" ? Number(value.replace(/,/g, "").trim()) : Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) : null;
+}
+
+/**
+ * What a verify reply says about one deposit. Credit needs all of: status
+ * "success", our reference, GHS, and the exact gross amount we asked for.
+ * A paid payment at any other amount stays pending for an operator to look at.
+ */
+export function veloraOutcome(
+  body: Record<string, unknown> | null | undefined,
+  reference: string,
+  meta?: Record<string, unknown>,
+): ChargeOutcome {
+  if (!body) return { status: "pending" };
+  const payment = (body.data && typeof body.data === "object" ? body.data : body) as Record<string, unknown>;
+  if (payment.reference !== reference) return { status: "pending" };
+  const state = String(payment.status ?? "").toLowerCase();
+  if (state === "failed") return { status: "failed" };
+  if (state !== "success") return { status: "pending" };
+
+  const currency = String(payment.currency ?? "").toUpperCase();
+  const paid = veloraCents(payment.amount);
+  const expected = veloraCents(meta?.velora_amount);
+  if (currency !== "GHS" || paid === null) {
+    veloraLog("verify-mismatch", reference, 200, `currency=${currency} amount=${String(payment.amount)}`);
+    return { status: "pending" };
+  }
+  if (expected !== null && paid !== expected) {
+    veloraLog("verify-mismatch", reference, 200, `expected=${expected / 100} paid=${paid / 100}`);
+    return { status: "pending" };
+  }
+  return { status: "confirmed", paidAmount: paid / 100, paidCurrency: "GHS" };
+}
+
+const velora: GatewayAdapter = {
+  id: "velora",
+  label: "Velora",
+  async start({ reference, amount, currency, phone, name, redirectUrl }) {
+    const unavailable = "Online deposits are not available right now";
+    if (!veloraKey()) return { ok: false, error: unavailable };
+    if (currency.toUpperCase() !== "GHS") return { ok: false, error: unavailable };
+
+    const local = alphapayPhone(phone, currency);
+    if (!/^0\d{9}$/.test(local)) return { ok: false, error: "Enter a valid mobile money number" };
+
+    let origin: string;
+    try {
+      origin = new URL(redirectUrl).origin;
+    } catch {
+      return { ok: false, error: unavailable };
+    }
+
+    const sentAmount = (Math.round(amount * 100) / 100).toFixed(2);
+    // Velora picks the network from the number itself; none is sent.
+    const reply = await veloraRequest("/payments/initialize/", {
+      method: "POST",
+      body: JSON.stringify({
+        reference,
+        amount: sentAmount,
+        currency: "GHS",
+        domain: veloraDomain(origin),
+        phone_number: local,
+        customer_name: (name || "Pep Stake player").slice(0, 100),
+        callback_url: `${origin}${VELORA_CALLBACK_PATH}`,
+      }),
+    });
+
+    if (reply.kind === "unreachable") {
+      veloraLog("initialize", reference, "unreachable");
+      return { ok: false, error: "Could not reach the payment service. Try again shortly." };
+    }
+    if (reply.kind === "timeout") {
+      // The code may or may not have been sent. The row stays pending under
+      // this reference and the reconciler verifies it; nothing is re-sent.
+      veloraLog("initialize", reference, "timeout");
+      return {
+        ok: false,
+        keepPending: true,
+        metadata: { velora_amount: sentAmount, velora_uncertain: true },
+        error: "The payment service is slow to answer. If an SMS code reaches you, wait a minute and tap Deposit again.",
+      };
+    }
+
+    const { status, json } = reply;
+    veloraLog("initialize", reference, status);
+    const checkout = httpsCheckoutUrl(json?.checkout_url);
+    if (status >= 200 && status < 300 && checkout && (json?.reference === undefined || json.reference === reference)) {
+      return {
+        ok: true,
+        redirectUrl: checkout,
+        metadata: { checkout_url: checkout, velora_amount: sentAmount, velora_status: json?.status ?? null },
+      };
+    }
+
+    if (status === 409) {
+      // Duplicate reference: the existing payment is what counts. Verify it.
+      return { ok: false, keepPending: true, metadata: { velora_amount: sentAmount }, error: veloraErrorMessage(json, status), httpStatus: 409 };
+    }
+    if (status >= 200 && status < 300) {
+      console.error("[velora] initialize returned no checkout_url", reference);
+      return { ok: false, error: "The payment service did not return a payment page", httpStatus: 502 };
+    }
+    // A JSON error proves Velora was reached: its own message goes to the player.
+    return {
+      ok: false,
+      error: veloraErrorMessage(json, status),
+      httpStatus: status >= 400 && status < 500 ? status : 502,
+    };
+  },
+  async status(reference, meta) {
+    const reply = await veloraRequest(`/payments/verify/${encodeURIComponent(reference)}/`);
+    if (reply.kind !== "reply") {
+      veloraLog("verify", reference, reply.kind);
+      return { status: "pending" };
+    }
+    if (!(reply.status >= 200 && reply.status < 300)) {
+      veloraLog("verify", reference, reply.status);
+      return { status: "pending" };
+    }
+    const outcome = veloraOutcome(reply.json, reference, meta);
+    if (outcome.status !== "pending") veloraLog("verify", reference, reply.status, outcome.status);
+    return outcome;
+  },
+};
+
 // ------------------------------------------------------------- OpusTack Pay
 
 /**
@@ -1256,6 +1516,7 @@ const ADAPTERS: Record<Gateway, GatewayAdapter> = {
   opustack,
   shinobipay,
   paymulti,
+  velora,
 };
 
 /**

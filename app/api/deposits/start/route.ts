@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { db } from "@/lib/supabase";
 import { getCountry } from "@/lib/countries";
 import { alphapaySessionUrl, httpsCheckoutUrl } from "@/lib/alphapay-url";
-import { adapterFor, alphapayHostedUrl, paymultiReady, shinobipayReady } from "@/lib/gateways";
+import { adapterFor, alphapayHostedUrl, paymultiReady, shinobipayReady, veloraReady } from "@/lib/gateways";
 import type { Gateway } from "@/lib/countries";
 import { paymentReference } from "@/lib/codes";
 import { isFrozen, FROZEN_MESSAGE } from "@/lib/schema";
@@ -47,8 +47,9 @@ export async function POST(req: Request) {
 
   const country = getCountry(user.country_code);
   // A rail with no live key on this deployment is skipped instead of failing:
-  // PayMulti falls back to ShinobiPay, and ShinobiPay to OpusTack.
+  // Velora falls back to PayMulti, PayMulti to ShinobiPay, ShinobiPay to OpusTack.
   let gateway: Gateway | null = country.gateway;
+  if (gateway === "velora" && !veloraReady()) gateway = "paymulti";
   if (gateway === "paymulti" && !paymultiReady()) gateway = "shinobipay";
   if (gateway === "shinobipay" && !shinobipayReady()) gateway = "opustack";
   const adapter = gateway ? adapterFor(gateway) : undefined;
@@ -100,7 +101,8 @@ export async function POST(req: Request) {
     .limit(1)
     .maybeSingle();
   // These finish on the rail's own page; there is no handset prompt to wait on.
-  const hosted = adapter.id === "opustack" || adapter.id === "paypulse" || adapter.id === "potpay";
+  const hosted =
+    adapter.id === "opustack" || adapter.id === "paypulse" || adapter.id === "potpay" || adapter.id === "velora";
   if (recent && recent.provider === adapter.id) {
     const recentMeta = (recent.metadata ?? {}) as Record<string, unknown>;
     const outcome = await adapter.status(recent.reference, recentMeta);
@@ -114,6 +116,14 @@ export async function POST(req: Request) {
           : awaitingCode
             ? alphapayHostedUrl(recent.reference, recentMeta) || null
             : alphapaySessionUrl(recentMeta.checkout_url);
+      // A Velora start that timed out has an unknown outcome. Until the
+      // window passes, it is verified rather than replaced by a new payment.
+      if (hosted && !checkout && recentMeta.velora_uncertain === true) {
+        return NextResponse.json(
+          { error: "Your last deposit is still being checked. Wait a minute, then try again.", reference: recent.reference },
+          { status: 409 },
+        );
+      }
       // A hosted row with no https page cannot be reused. Start a new one.
       if (!hosted || checkout) {
         const waitSeconds = Math.max(
@@ -164,8 +174,21 @@ export async function POST(req: Request) {
   });
 
   if (!result.ok) {
-    await supabase.from("payments").update({ status: "failed" }).eq("reference", reference);
-    return NextResponse.json({ error: result.error ?? "Could not start your deposit" }, { status: 502 });
+    if (result.keepPending) {
+      // Unknown outcome (a timeout, a duplicate reference). The row stays
+      // pending under this same reference so the reconciler verifies it; no
+      // new payment is started automatically.
+      await supabase
+        .from("payments")
+        .update({ metadata: { type: "deposit", gateway: adapter.id, ...(result.metadata ?? {}) } })
+        .eq("reference", reference);
+    } else {
+      await supabase.from("payments").update({ status: "failed" }).eq("reference", reference);
+    }
+    const code = result.httpStatus && result.httpStatus >= 400 && result.httpStatus < 600 ? result.httpStatus : 502;
+    // 401/403 are about our merchant key or domain, not the player's request.
+    const status = code === 401 || code === 403 ? 502 : code;
+    return NextResponse.json({ error: result.error ?? "Could not start your deposit", reference }, { status });
   }
 
   // The rail's own charge id is the authoritative way to ask after this

@@ -1,12 +1,15 @@
 
 export type PayoutRail = "mobile" | "bank";
-export type Gateway = "alphapay" | "paypulse" | "potpay" | "opustack" | "shinobipay" | "paymulti";
+export type Gateway = "alphapay" | "paypulse" | "potpay" | "opustack" | "shinobipay" | "paymulti" | "velora";
 
 /** Every rail a payment row may name, so old deposits can still be checked. */
-export const GATEWAYS: Gateway[] = ["alphapay", "paypulse", "potpay", "opustack", "shinobipay", "paymulti"];
+export const GATEWAYS: Gateway[] = ["alphapay", "paypulse", "potpay", "opustack", "shinobipay", "paymulti", "velora"];
 
-/** Rails a country may be pointed at. PotPay is retired: no new deposits start on it. */
-const SELECTABLE: Gateway[] = ["paymulti", "shinobipay", "opustack", "alphapay", "paypulse"];
+/**
+ * Rails a country may be pointed at. PotPay is retired: no new deposits start
+ * on it. Velora is its successor (DEPOSIT_GATEWAY_GH=velora).
+ */
+const SELECTABLE: Gateway[] = ["velora", "paymulti", "shinobipay", "opustack", "alphapay", "paypulse"];
 
 export type KycKind = "bvn" | "nin" | "national_id";
 

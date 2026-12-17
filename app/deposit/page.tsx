@@ -134,7 +134,10 @@ function DepositForm() {
       }
 
       const sessionUrl =
-        json.provider === "opustack" || json.provider === "paypulse" || json.provider === "potpay"
+        json.provider === "opustack" ||
+        json.provider === "paypulse" ||
+        json.provider === "potpay" ||
+        json.provider === "velora"
           ? httpsCheckoutUrl(json.redirectUrl)
           : alphapaySessionUrl(json.redirectUrl);
       if (sessionUrl) {
